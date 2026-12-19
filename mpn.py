@@ -1,7 +1,8 @@
+import math
 import numpy as np
 import pandas as pd
-from scipy.optimize import minimize
-from scipy.stats import binom, norm
+from scipy.optimize import brentq
+from scipy.special import logsumexp
 from typing import Any
 
 
@@ -16,55 +17,84 @@ def mpn_maximum_likelihood_estimation(experiment: Any, inoculum_amounts: list[fl
         replicates (int): Number of replicates per dilution.
 
     Returns:
-        mpn (float): MPN estimate
+        mpn (float): MPN estimate (0.0 if all tubes are negative, math.inf if all tubes are positive)
     """
+    log10_w = np.asarray(inoculum_amounts, dtype=float)
+    pos = np.asarray(positives, dtype=float)
 
-    def neg_log_likelihood(log_mpn_guess: float) -> float:
+    if log10_w.size == 0 or log10_w.shape != pos.shape:
+        raise ValueError(f"Experiment {experiment}: inoculum_amounts and positives must be non-empty and the same length")
+    if replicates <= 0 or not np.isfinite(replicates):
+        raise ValueError(f"Experiment {experiment}: replicates must be a positive number")
+    if not (np.all(np.isfinite(log10_w)) and np.all(np.isfinite(pos))):
+        raise ValueError(f"Experiment {experiment}: inoculum_amounts and positives must be finite")
+    if np.any(pos < 0) or np.any(pos > replicates):
+        raise ValueError(f"Experiment {experiment}: positives must be between 0 and replicates")
+
+    if np.sum(pos) == 0:
+        return 0.0
+    if np.all(pos == replicates):
+        return math.inf
+
+    # Shift log10 inoculum amounts so the largest dilution has scaled weight 1.0.
+    # Let u = ln(lambda * 10**shift); then lambda * w_i = exp(u + log_w_i).
+    shift = float(np.max(log10_w))
+    log_w = (log10_w - shift) * math.log(10.0)
+    w_scaled = np.exp(log_w)
+    log_rhs = math.log(float(replicates) * float(np.sum(w_scaled)))
+
+    pos_mask = pos > 0
+    log_pos = np.log(pos[pos_mask])
+    log_w_pos = log_w[pos_mask]
+    neg_mask = pos < replicates
+
+    def log_score(u: float) -> float:
         """
-        Negative log-likelihood function using log MPN guess.
+        Log-transformed exact Halvorson-Ziegler score equation:
+        ln(sum(x_i * w_i / (1 - exp(-lambda * w_i)))) - ln(sum(n_i * w_i)).
+        Strictly decreasing in u = ln(lambda * 10**shift).
         """
-        # Convert log_mpn_guess to linear for probability calculation
-        mpn_guess = 10 ** log_mpn_guess
+        log_z = u + log_w_pos
+        log_prob = np.empty_like(log_z)
+        small = log_z < -30.0
+        large = log_z > 40.0
+        mid = ~(small | large)
+        if np.any(small):
+            z_small = np.exp(log_z[small])
+            log_prob[small] = log_z[small] - 0.5 * z_small
+        if np.any(mid):
+            log_prob[mid] = np.log(-np.expm1(-np.exp(log_z[mid])))
+        if np.any(large):
+            log_prob[large] = 0.0
+        log_lhs = float(logsumexp(log_pos + log_w_pos - log_prob))
+        return log_lhs - log_rhs
 
-        # Probability p for success (positive response) for each inoculum amount (or dilution) given an mpn_guess (geometric mean of all inoculum_amounts(log10) levels)
-        probabilities = 1 - np.exp(-mpn_guess * (10 ** np.array(inoculum_amounts, dtype=float)))
-        
-        # Probability mass function for binomial distribution
-        # Computes probability of exactly k successes (positives) in n independent trials (replicates) with success probability of p (probabilities)
-        likelihoods = binom.pmf(positives, replicates, probabilities)
+    # Initial bracket anchored to the positive/negative dilution window, widened dynamically
+    u_low = -float(np.max(log_w_pos)) - 20.0
+    u_high = -float(np.min(log_w[neg_mask])) + 20.0
 
-        # Return the sum of negative log-likelihood with minimum likelihood of 1e-10 to avoid log(0)
-        # This function will be minimized to estimate the MPN
-        return -np.sum(np.log(np.maximum(likelihoods, 1e-10)))
-    
-    def neg_log_likelihood_bayesian_prior(log_mpn: float) -> float:
-        """
-        Set a prior distribution on the MPN estimate to reduce overfitting to "zero positives"
-        """
-        prior = norm.logpdf(log_mpn, loc=0, scale=1)
-        return neg_log_likelihood(log_mpn) - prior
+    step = 20.0
+    while log_score(u_low) <= 0.0:
+        u_low -= step
+        step *= 2.0
+        if u_low < -1e6:
+            raise ValueError(f"Experiment {experiment}: failed to bracket lower bound of MPN estimate")
 
-    # Initial guess calculated as geometric mean of observed log10 inoculum amounts
-    log_mpn_guess = np.log10(10 ** np.mean(inoculum_amounts))
+    step = 20.0
+    while log_score(u_high) >= 0.0:
+        u_high += step
+        step *= 2.0
+        if u_high > 1e6:
+            raise ValueError(f"Experiment {experiment}: failed to bracket upper bound of MPN estimate")
 
-    # Optimize the negative log-likelihood
-    result = minimize(neg_log_likelihood, log_mpn_guess, method='Nelder-Mead')
+    u_root = brentq(log_score, u_low, u_high, xtol=1e-12, rtol=1e-12, maxiter=1000)
+    log_mpn = u_root - shift * math.log(10.0)
+    if log_mpn > math.log(np.finfo(float).max):
+        return math.inf
+    return float(math.exp(log_mpn))
 
-    if result.success:
-        # Check if "zero positives" were overfitted and if True use bayesian prior
-        # Threshold of calculated MPN < 1 was chosen arbitrarily
-        if 10 ** result.x[0] < 1:
-            result = minimize(neg_log_likelihood_bayesian_prior, log_mpn_guess, method='Nelder-Mead')
-        mpn = 10 ** result.x[0]
 
-        # Return MPN in linear scale
-        return mpn
-    
-    else:
-        raise ValueError(f"Experiment {experiment}: MPN estimation failed to converge")
-    
-
-def calculate_mpn_adjustment(mpn: float, sigma: float, skewness: float, z_alpha_over_2: float) -> tuple[float]:
+def calculate_mpn_adjustment(mpn: float, sigma: float, skewness: float, z_alpha_over_2: float) -> tuple[float, float]:
     """
     Calculate the confidence interval given the MPN value.
 
@@ -75,20 +105,27 @@ def calculate_mpn_adjustment(mpn: float, sigma: float, skewness: float, z_alpha_
         z_alpha_over_2 (float): The critical value for the confidence interval (e.g., 1.96 for 95% CI)
 
     Returns:
-        confidence_interval (tuple[float]): Confidence interval limits (CI_high, CI_low) in linear scale
+        confidence_interval (tuple[float, float]): Confidence interval limits (CI_low, CI_high) in linear scale
     """
+    if mpn < 0:
+        raise ValueError("MPN estimate must be non-negative")
+    if mpn == 0:
+        return (0.0, math.nan)
+    if math.isinf(mpn):
+        return (math.nan, math.inf)
 
     # Convert MPN to log10
     log_mpn = np.log10(mpn)
 
-    # Calculate confidence interval limits
-    adjustment = z_alpha_over_2 * sigma + (((z_alpha_over_2 ** 2) - 1) / 6) * skewness * sigma
-    log_adjusted_mpn_low = log_mpn - adjustment
-    log_adjusted_mpn_high = log_mpn + adjustment
+    # Apply Cornish-Fisher skewness term with the same sign to both quantiles,
+    # since ((-z)**2 - 1) / 6 == (z**2 - 1) / 6.
+    skew_shift = (((z_alpha_over_2 ** 2) - 1) / 6) * skewness * sigma
+    log_adjusted_mpn_low = log_mpn - z_alpha_over_2 * sigma + skew_shift
+    log_adjusted_mpn_high = log_mpn + z_alpha_over_2 * sigma + skew_shift
 
     # Convert to linear scale
-    adjusted_mpn_low = 10 ** log_adjusted_mpn_low
-    adjusted_mpn_high = 10 ** log_adjusted_mpn_high
+    adjusted_mpn_low = float(10 ** log_adjusted_mpn_low)
+    adjusted_mpn_high = float(10 ** log_adjusted_mpn_high)
 
     return (adjusted_mpn_low, adjusted_mpn_high)
 
@@ -113,6 +150,7 @@ def calculate_mpn(data: pd.DataFrame, replicates: int, column_names: list[str], 
 
     print("\nInitiate mpn calculation.\n")
 
+    data = data.copy()
     results = []
     if transform_inoculum_log10:
         data[column_names[1]] = np.log10(data[column_names[1]])
@@ -121,7 +159,6 @@ def calculate_mpn(data: pd.DataFrame, replicates: int, column_names: list[str], 
     for experiment, group in data.groupby(column_names[0]):
         inoculum_amounts = group[column_names[1]].tolist()  # Convert to list
         positives = group[column_names[2]].tolist()  # Convert to list
-        replicates = replicates
         print(f"Calculate mpn for {experiment}.")
 
         try:
